@@ -1,0 +1,10 @@
+*.obj
+*.o
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.log
+*.old
+.vs/
+.vscode/
