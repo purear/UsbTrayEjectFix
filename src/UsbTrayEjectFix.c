@@ -233,6 +233,7 @@ typedef CONFIGRET (WINAPI *PFN_CM_Get_Device_IDW)(DEVINST, PWSTR, ULONG, ULONG);
 
 typedef HRESULT (WINAPI *PFN_DllGetClassObject)(REFCLSID, REFIID, LPVOID *);
 typedef HRESULT (WINAPI *PFN_DllCanUnloadNow)(void);
+typedef void (CALLBACK *PFN_HotPlugNotifyW)(HWND, HINSTANCE, LPWSTR, int);
 
 /* ============================================================================
  * Global State
@@ -673,6 +674,35 @@ static void ShowSafeRemoveNotification(HWND trayHwnd, const WCHAR *deviceName) {
     }
 }
 
+static void ShowNativeHotPlugSafeRemovalNotification(const WCHAR *usbDevId, const WCHAR *deviceName) {
+    HMODULE hHotPlug = LoadLibraryW(L"hotplug.dll");
+    if (hHotPlug) {
+        if (usbDevId && usbDevId[0]) {
+            PFN_HotPlugNotifyW pNotify =
+                (PFN_HotPlugNotifyW)GetProcAddress(hHotPlug, "HotPlugSafeRemovalNotificationW");
+            if (pNotify) {
+                WCHAR devBuf[260];
+                lstrcpynW(devBuf, usbDevId, 260);
+                pNotify(NULL, NULL, devBuf, 0);
+                FreeLibrary(hHotPlug);
+                return;
+            }
+        }
+        if (deviceName && deviceName[0]) {
+            PFN_HotPlugNotifyW pDriveNotify =
+                (PFN_HotPlugNotifyW)GetProcAddress(hHotPlug, "HotPlugSafeRemovalDriveNotificationW");
+            if (pDriveNotify) {
+                WCHAR nameBuf[260];
+                lstrcpynW(nameBuf, deviceName, 260);
+                pDriveNotify(NULL, NULL, nameBuf, 0);
+                FreeLibrary(hHotPlug);
+                return;
+            }
+        }
+        FreeLibrary(hHotPlug);
+    }
+}
+
 static DWORD WINAPI EjectWorkerThread(LPVOID lpParam) {
     EJECT_TASK *task = (EJECT_TASK *)lpParam;
     if (!task) return 0;
@@ -746,8 +776,10 @@ static DWORD WINAPI EjectWorkerThread(LPVOID lpParam) {
         }
     }
 
-    if (anyEjected && !pnpOk) {
-        ShowSafeRemoveNotification(task->trayHwnd, task->deviceName);
+    /* 5. Always show the genuine Windows native "Safe to Remove Hardware" notification */
+    if (anyEjected || pnpOk) {
+        const WCHAR *firstUsbId = (diskCount > 0 && usbIds[0][0]) ? usbIds[0] : NULL;
+        ShowNativeHotPlugSafeRemovalNotification(firstUsbId, task->deviceName);
     }
 
     HeapFree(GetProcessHeap(), 0, task);
