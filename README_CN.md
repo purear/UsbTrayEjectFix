@@ -34,16 +34,16 @@
 
 ```mermaid
 flowchart TD
-    A["explorer.exe 启动"] --> B["加载 HKCU COM 代理<br/>{68ddbb56-9d1d-4fd9-89c5-c0da2a625392}"]
-    B --> C["UsbTrayEjectFix.dll 加载原版 System32\\stobject.dll<br/>并动态 Hook Delay-Import IAT (TrackPopupMenu / Shell_NotifyIconW)"]
-    C --> D["用户点击右下角原生托盘 → 弹出设备"]
-    D --> E{"是否包含盘符<br/>(如 E:)?"}
-    E -->|否 (MTP 手机 / 声卡 / 显卡坞等)| F["原封不动放行给系统原版 stobject.dll 处理"]
-    E -->|是 (USB 存储设备)| G["拦截点击并返回 0 (阻止原版“占用中”报错弹窗)"]
-    G --> H["后台线程 (~40ms) 执行盘符路线:<br/>FlushFileBuffers → LOCK → DISMOUNT → EJECT_MEDIA"]
-    H --> I["异步拉起无常驻 SYSTEM 任务:<br/>卸载隐藏分区 + 执行 CM_Request_Device_EjectW"]
-    H --> J["0.1 秒内秒弹 Windows 原生通知<br/>动态读取设备 PnP 名称 (如“USB 大容量存储设备”)"]
-    I --> K["USB 彻底断电 (CM_PROB_HELD_FOR_EJECT)<br/>+ 盘符与托盘图标彻底消失"]
+    A["explorer.exe 启动"] --> B["加载 HKCU COM 代理<br>CLSID 68ddbb56-9d1d-4fd9-89c5-c0da2a625392"]
+    B --> C["UsbTrayEjectFix.dll 加载原版 stobject.dll<br>动态 Hook Delay-Import IAT: TrackPopupMenu 与 Shell_NotifyIconW"]
+    C --> D["用户点击右下角原生托盘 -> 弹出设备"]
+    D --> E{"是否包含盘符?"}
+    E -->|"否 - MTP 手机 / 声卡 / 显卡坞等"| F["原封不动放行给系统原版 stobject.dll"]
+    E -->|"是 - USB 存储设备"| G["拦截点击并返回 0<br>阻止原版占用报错弹窗"]
+    G --> H["后台线程 (~40ms) 执行盘符路线<br>FlushFileBuffers -> LOCK -> DISMOUNT -> EJECT_MEDIA"]
+    H --> I["异步拉起无常驻 SYSTEM 任务<br>卸载隐藏分区 + CM_Request_Device_EjectW"]
+    H --> J["0.1 秒内秒弹 Windows 原生通知<br>动态读取原生 PnP 设备名如 USB 大容量存储设备"]
+    I --> K["USB 彻底断电 - CM_PROB_HELD_FOR_EJECT<br>盘符与托盘图标彻底消失"]
 ```
 
 关键设计细节：

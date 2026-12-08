@@ -34,16 +34,16 @@ Many Windows 10 / 11 (especially Windows 11 24H2) users run into this exact cont
 
 ```mermaid
 flowchart TD
-    A["explorer.exe starts"] --> B["Loads HKCU COM proxy<br/>{68ddbb56-9d1d-4fd9-89c5-c0da2a625392}"]
-    B --> C["UsbTrayEjectFix.dll loads real System32\\stobject.dll<br/>and hooks Delay-Import IAT (TrackPopupMenu / Shell_NotifyIconW)"]
+    A["explorer.exe starts"] --> B["Load HKCU COM proxy<br>CLSID 68ddbb56-9d1d-4fd9-89c5-c0da2a625392"]
+    B --> C["UsbTrayEjectFix.dll loads real stobject.dll<br>Hooks Delay-Import IAT: TrackPopupMenu & Shell_NotifyIconW"]
     C --> D["User clicks native System Tray -> Eject Device"]
-    D --> E{"Has drive letter<br/>(e.g. E:)?"}
-    E -->|No (MTP phone / audio / eGPU)| F["Pass straight through to native stobject.dll untouched"]
-    E -->|Yes (USB storage)| G["Intercept click & return 0 (blocks broken veto dialog)"]
-    G --> H["Worker thread (~40ms):<br/>FlushFileBuffers -> LOCK -> DISMOUNT -> EJECT_MEDIA"]
-    H --> I["Fire async on-demand SYSTEM task (zero idle process):<br/>dismount hidden partitions + CM_Request_Device_EjectW"]
-    H --> J["Instant (<0.1s) native Windows toast with real PnP name<br/>(e.g. 'USB Mass Storage Device' is now safe to remove)"]
-    I --> K["USB powered off (CM_PROB_HELD_FOR_EJECT)<br/>+ drive letter & tray icon completely removed"]
+    D --> E{"Has drive letter?"}
+    E -->|"No - MTP phone / audio / eGPU"| F["Pass through to native stobject.dll untouched"]
+    E -->|"Yes - USB storage"| G["Intercept click & return 0<br>Blocks broken 'device in use' dialog"]
+    G --> H["Worker thread (~40ms)<br>FlushFileBuffers -> LOCK -> DISMOUNT -> EJECT_MEDIA"]
+    H --> I["Fire async on-demand SYSTEM task<br>Dismount hidden partitions + CM_Request_Device_EjectW"]
+    H --> J["Instant native Windows toast (<0.1s)<br>Shows real PnP name e.g. USB Mass Storage Device"]
+    I --> K["USB powered off - CM_PROB_HELD_FOR_EJECT<br>Drive letter & tray icon completely removed"]
 ```
 
 Key architectural highlights:
