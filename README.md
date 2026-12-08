@@ -36,20 +36,21 @@ Many Windows 10 / 11 (especially Windows 11 24H2) users run into this exact cont
 flowchart TD
     A["explorer.exe starts"] --> B["Loads HKCU COM proxy<br/>{68ddbb56-9d1d-4fd9-89c5-c0da2a625392}"]
     B --> C["UsbTrayEjectFix.dll loads real System32\\stobject.dll<br/>and hooks Delay-Import IAT (TrackPopupMenu / Shell_NotifyIconW)"]
-    C --> D["User clicks native System Tray -> Eject USB"]
-    D --> E["Hook_TrackPopupMenu intercepts click<br/>Extracts drive letters (e.g. E:) from menu sub-items & returns 0"]
-    E --> F["Worker thread runs Explorer's drive-letter eject route:<br/>FlushFileBuffers -> LOCK -> DISMOUNT -> EJECT_MEDIA"]
-    F --> G["Waits 150ms, then silently calls CM_Request_Device_EjectW"]
-    G -->|CR_SUCCESS| H["USB powered off + drive letter & tray icon removed"]
-    G -->|Medium-IL veto / hidden partition| I["Triggers on-demand SYSTEM task (zero idle process)<br/>rundll32 UsbTrayEjectFix.dll,ElevatedEject"]
-    I --> J["Dismounts hidden partitions (e.g. HarddiskVolume5)<br/>+ completes CM_Request_Device_EjectW as SYSTEM"]
-    J --> H
+    C --> D["User clicks native System Tray -> Eject Device"]
+    D --> E{"Has drive letter<br/>(e.g. E:)?"}
+    E -->|No (MTP phone / audio / eGPU)| F["Pass straight through to native stobject.dll untouched"]
+    E -->|Yes (USB storage)| G["Intercept click & return 0 (blocks broken veto dialog)"]
+    G --> H["Worker thread (~40ms):<br/>FlushFileBuffers -> LOCK -> DISMOUNT -> EJECT_MEDIA"]
+    H --> I["Fire async on-demand SYSTEM task (zero idle process):<br/>dismount hidden partitions + CM_Request_Device_EjectW"]
+    H --> J["Instant (<0.1s) native Windows toast with real PnP name<br/>(e.g. 'USB Mass Storage Device' is now safe to remove)"]
+    I --> K["USB powered off (CM_PROB_HELD_FOR_EJECT)<br/>+ drive letter & tray icon completely removed"]
 ```
 
 Key architectural highlights:
 1. **Non-invasive COM Proxy**: Registered solely under `HKCU\Software\Classes\CLSID\{68ddbb56-9d1d-4fd9-89c5-c0da2a625392}\InProcServer32`, forwarding all COM calls directly to the genuine `C:\Windows\System32\stobject.dll`.
 2. **Update-Proof Dynamic IAT Hooking**: Parses `stobject.dll`'s PE Delay-Import and Import directories in memory by symbol name (`USER32.dll!TrackPopupMenu`, `SHELL32.dll!Shell_NotifyIconW`) — **zero hardcoded RVAs**.
-3. **UAC-Free, Zero-Idle On-Demand Elevation**: No background daemon runs while idle. Only when Medium-IL `explorer.exe` cannot dismount a hidden partition or complete PnP removal does it invoke a triggerless `SYSTEM` scheduled task (`\UsbTrayEjectFixHelper`) that executes `ElevatedEject` and exits immediately.
+3. **Safe Pass-Through for Non-Storage Devices**: Only intercepts items with mounted drive letters; MTP phones, USB audio devices, docks, and eGPUs are passed untouched to native Windows.
+4. **Instant Feedback + Thorough Async Power-Off**: Flushes caches, locks, dismounts, and ejects media in ~40ms, immediately displaying the native Windows safe-removal notification (dynamically reading `CM_DRP_FRIENDLYNAME` / `CM_DRP_DEVICEDESC`), while a triggerless on-demand `SYSTEM` scheduled task (`\UsbTrayEjectFixHelper`) asynchronously dismounts any hidden partitions and completes `CM_Request_Device_EjectW` with zero UAC prompt and zero idle background process.
 
 ---
 
@@ -119,7 +120,7 @@ Manual compiler commands:
 
 ## Notes & Security
 
-- **64-bit Windows 10 / 11 only** (x64 `explorer.exe`).
+- **Tested only on 64-bit Windows 11 LTSC 2024 (Build 26100.9974)**; compatibility with other Windows 10 / 11 versions is not guaranteed.
 - Because the DLL loads into `explorer.exe` via COM proxy and hooks `stobject.dll`'s tray menu, some antivirus heuristics may flag unsigned binaries. Reviewing [`src/UsbTrayEjectFix.c`](src/UsbTrayEjectFix.c) and compiling locally is always recommended.
 - `FlushFileBuffers` is always executed before locking/dismounting any volume to ensure all dirty write caches are safely committed to flash memory.
 

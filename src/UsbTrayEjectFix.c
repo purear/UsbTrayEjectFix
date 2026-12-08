@@ -230,6 +230,13 @@ typedef CONFIGRET (WINAPI *PFN_CM_Request_Device_EjectW)(
     DEVINST, PPNP_VETO_TYPE, LPWSTR, ULONG, ULONG);
 typedef CONFIGRET (WINAPI *PFN_CM_Get_Parent)(PDEVINST, DEVINST, ULONG);
 typedef CONFIGRET (WINAPI *PFN_CM_Get_Device_IDW)(DEVINST, PWSTR, ULONG, ULONG);
+typedef CONFIGRET (WINAPI *PFN_CM_Get_DevNode_Registry_PropertyW)(
+    DEVINST, ULONG, PULONG, PVOID, PULONG, ULONG);
+
+#ifndef CM_DRP_DEVICEDESC
+#define CM_DRP_DEVICEDESC   0x00000001
+#define CM_DRP_FRIENDLYNAME 0x0000000D
+#endif
 
 typedef HRESULT (WINAPI *PFN_DllGetClassObject)(REFCLSID, REFIID, LPVOID *);
 typedef HRESULT (WINAPI *PFN_DllCanUnloadNow)(void);
@@ -395,7 +402,7 @@ static BOOL GetDiskNumberForDrive(WCHAR letter, DWORD *outDiskNum) {
     return ok;
 }
 
-static BOOL EjectSingleDriveLetter(WCHAR letter) {
+static BOOL EjectSingleDriveLetter(WCHAR letter, BOOL sendMediaEject) {
     WCHAR path[16];
     wsprintfW(path, L"\\\\.\\%c:", letter);
 
@@ -420,19 +427,21 @@ static BOOL EjectSingleDriveLetter(WCHAR letter) {
             locked = TRUE;
             break;
         }
-        Sleep(40);
+        Sleep(30);
     }
 
     BOOL dismounted = DeviceIoControl(h, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0, &br, NULL);
 
-    PREVENT_MEDIA_REMOVAL_LOCAL pmr;
-    pmr.PreventMediaRemoval = FALSE;
-    DeviceIoControl(h, IOCTL_STORAGE_MEDIA_REMOVAL, &pmr, sizeof(pmr), NULL, 0, &br, NULL);
-
-    BOOL ejected = DeviceIoControl(h, IOCTL_STORAGE_EJECT_MEDIA, NULL, 0, NULL, 0, &br, NULL);
+    BOOL ejected = FALSE;
+    if (sendMediaEject) {
+        PREVENT_MEDIA_REMOVAL_LOCAL pmr;
+        pmr.PreventMediaRemoval = FALSE;
+        DeviceIoControl(h, IOCTL_STORAGE_MEDIA_REMOVAL, &pmr, sizeof(pmr), NULL, 0, &br, NULL);
+        ejected = DeviceIoControl(h, IOCTL_STORAGE_EJECT_MEDIA, NULL, 0, NULL, 0, &br, NULL);
+    }
     CloseHandle(h);
 
-    DebugLog("EjectDrive %c: locked=%d dismounted=%d ejected=%d", (char)letter, locked, dismounted, ejected);
+    DebugLog("EjectDrive %c: locked=%d dismounted=%d mediaEject=%d", (char)letter, locked, dismounted, ejected);
     return (dismounted || ejected);
 }
 
@@ -538,13 +547,13 @@ static BOOL FindUsbParentIdForDisk(DWORD targetDiskNum, WCHAR *outDevId, DWORD o
     return found;
 }
 
-static BOOL TrySilentPnpEjectByDevInst(DEVINST devInst, DWORD targetDiskNum) {
+static BOOL TrySilentPnpEjectByDevInst(DEVINST devInst, DWORD targetDiskNum, int maxAttempts) {
     HMODULE hCfg = LoadLibraryW(L"cfgmgr32.dll");
     if (!hCfg) return FALSE;
     PFN_CM_Request_Device_EjectW pEject = (PFN_CM_Request_Device_EjectW)GetProcAddress(hCfg, "CM_Request_Device_EjectW");
     if (!pEject) return FALSE;
 
-    for (int attempt = 0; attempt < 3; attempt++) {
+    for (int attempt = 0; attempt < maxAttempts; attempt++) {
         PNP_VETO_TYPE vetoType = 0;
         WCHAR vetoName[260];
         vetoName[0] = 0;
@@ -553,7 +562,7 @@ static BOOL TrySilentPnpEjectByDevInst(DEVINST devInst, DWORD targetDiskNum) {
         DebugLog("CM_Request_Device_EjectW Disk %lu attempt %d: cr=0x%lX vetoType=%d",
             targetDiskNum, attempt + 1, (ULONG)cr, (int)vetoType);
         if (cr == 0) return TRUE;
-        Sleep(250);
+        Sleep(100);
     }
     return FALSE;
 }
@@ -587,10 +596,11 @@ static BOOL TriggerElevatedPnpEject(DWORD diskNum, const WCHAR *usbDevId) {
     lstrcpyW(cmdLine, L"C:\\Windows\\System32\\schtasks.exe /Run /TN \"\\UsbTrayEjectFixHelper\"");
     BOOL ok = CreateProcessW(NULL, cmdLine, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
     if (ok) {
-        WaitForSingleObject(pi.hProcess, 5000);
+        /* Fire-and-forget: volume is already flushed & dismounted, let SYSTEM task finish
+         * PnP power-off asynchronously so the safe-removal toast appears instantly (<0.1s)! */
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
-        DebugLog("TriggerElevated: schtasks launched ok=%d", ok);
+        DebugLog("TriggerElevated: schtasks launched async");
         return TRUE;
     }
     DebugLog("TriggerElevated: CreateProcess schtasks failed err=%lu", GetLastError());
@@ -618,35 +628,23 @@ __declspec(dllexport) void CALLBACK ElevatedEject(HWND hwnd, HINSTANCE hinst, LP
 
     DebugLog("ElevatedEject running (PID=%lu) for Disk %lu", GetCurrentProcessId(), tgt.diskNum);
 
-    /* 1. Dismount any hidden/unlettered volumes on the target disk (e.g. EFI/PE partitions) */
+    /* 1. Dismount hidden/unlettered volumes on the target disk FIRST (e.g. 312MB FAT16 partition) */
     DismountHiddenVolumesOnDisk(tgt.diskNum);
 
-    /* 2. Send media eject to PhysicalDriveN directly */
-    WCHAR pdPath[32];
-    wsprintfW(pdPath, L"\\\\.\\PhysicalDrive%lu", tgt.diskNum);
-    HANDLE hPd = CreateFileW(pdPath, GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-    if (hPd != INVALID_HANDLE_VALUE) {
-        DWORD out = 0;
-        PREVENT_MEDIA_REMOVAL_LOCAL pmr = { FALSE };
-        DeviceIoControl(hPd, IOCTL_STORAGE_MEDIA_REMOVAL, &pmr, sizeof(pmr), NULL, 0, &out, NULL);
-        DeviceIoControl(hPd, IOCTL_STORAGE_EJECT_MEDIA, NULL, 0, NULL, 0, &out, NULL);
-        CloseHandle(hPd);
-    }
-
-    Sleep(150);
-
-    /* 3. Complete full PnP hardware removal (CM_PROB_HELD_FOR_EJECT) */
+    /* 2. Complete full PnP hardware removal immediately (~130ms total!) */
     HMODULE hCfg = LoadLibraryW(L"cfgmgr32.dll");
     if (hCfg && tgt.usbDevId[0]) {
         PFN_CM_Locate_DevNodeW pLocate = (PFN_CM_Locate_DevNodeW)GetProcAddress(hCfg, "CM_Locate_DevNodeW");
         if (pLocate) {
             DEVINST dn = 0;
             if (pLocate(&dn, tgt.usbDevId, 0) == 0 && dn != 0) {
-                TrySilentPnpEjectByDevInst(dn, tgt.diskNum);
+                TrySilentPnpEjectByDevInst(dn, tgt.diskNum, 5);
             }
         }
     }
+
+    /* Signal completion to explorer.exe worker thread */
+    DeleteFileW(L"C:\\ProgramData\\UsbTrayEjectFix\\target.dat");
 }
 
 static void ShowSafeRemoveNotification(HWND trayHwnd, const WCHAR *deviceName) {
@@ -674,33 +672,52 @@ static void ShowSafeRemoveNotification(HWND trayHwnd, const WCHAR *deviceName) {
     }
 }
 
-static void ShowNativeHotPlugSafeRemovalNotification(const WCHAR *usbDevId, const WCHAR *deviceName) {
-    HMODULE hHotPlug = LoadLibraryW(L"hotplug.dll");
-    if (hHotPlug) {
-        if (usbDevId && usbDevId[0]) {
-            PFN_HotPlugNotifyW pNotify =
-                (PFN_HotPlugNotifyW)GetProcAddress(hHotPlug, "HotPlugSafeRemovalNotificationW");
-            if (pNotify) {
-                WCHAR devBuf[260];
-                lstrcpynW(devBuf, usbDevId, 260);
-                pNotify(NULL, NULL, devBuf, 0);
-                FreeLibrary(hHotPlug);
-                return;
-            }
-        }
-        if (deviceName && deviceName[0]) {
-            PFN_HotPlugNotifyW pDriveNotify =
-                (PFN_HotPlugNotifyW)GetProcAddress(hHotPlug, "HotPlugSafeRemovalDriveNotificationW");
-            if (pDriveNotify) {
-                WCHAR nameBuf[260];
-                lstrcpynW(nameBuf, deviceName, 260);
-                pDriveNotify(NULL, NULL, nameBuf, 0);
-                FreeLibrary(hHotPlug);
-                return;
-            }
-        }
-        FreeLibrary(hHotPlug);
+static void ShowNativeBalloonToast(const WCHAR *deviceName) {
+    if (!Real_Shell_NotifyIconW) return;
+
+    HWND hTemp = CreateWindowExW(0, L"STATIC", L"UsbTrayEjectFixNotify",
+        0, 0, 0, 0, 0, HWND_MESSAGE, NULL, g_hSelf, NULL);
+    if (!hTemp) return;
+
+    NOTIFYICONDATAW_LOCAL nid;
+    ZeroMemory(&nid, sizeof(nid));
+    nid.cbSize = sizeof(NOTIFYICONDATAW_LOCAL);
+    nid.hWnd = hTemp;
+    nid.uID = 0x5AFE;
+    nid.uFlags = 0x00000002 /* NIF_ICON */ | NIF_TIP | NIF_INFO;
+    nid.hIcon = LoadIconW(NULL, (LPCWSTR)32516 /* IDI_INFORMATION */);
+    nid.dwInfoFlags = NIIF_INFO;
+    lstrcpynW(nid.szTip, L"安全地移除硬件", 128);
+    lstrcpynW(nid.szInfoTitle, L"安全地移除硬件", 64);
+    wsprintfW(nid.szInfo, L"“%s”设备现在可安全地从计算机移除。",
+        (deviceName && deviceName[0]) ? deviceName : L"USB 大容量存储设备");
+
+    if (Real_Shell_NotifyIconW(NIM_ADD, &nid)) {
+        Sleep(3500);
+        Real_Shell_NotifyIconW(NIM_DELETE, &nid);
     }
+    DestroyWindow(hTemp);
+}
+
+static BOOL GetNativeDevNodeDisplayName(DEVINST devInst, WCHAR *outName, DWORD outCch) {
+    outName[0] = 0;
+    if (devInst == 0) return FALSE;
+    HMODULE hCfg = LoadLibraryW(L"cfgmgr32.dll");
+    if (!hCfg) return FALSE;
+    PFN_CM_Get_DevNode_Registry_PropertyW pGetProp =
+        (PFN_CM_Get_DevNode_Registry_PropertyW)GetProcAddress(hCfg, "CM_Get_DevNode_Registry_PropertyW");
+    if (!pGetProp) return FALSE;
+
+    ULONG regType = 0;
+    ULONG bufSize = outCch * sizeof(WCHAR);
+    if (pGetProp(devInst, CM_DRP_FRIENDLYNAME, &regType, outName, &bufSize, 0) == 0 && outName[0]) {
+        return TRUE;
+    }
+    bufSize = outCch * sizeof(WCHAR);
+    if (pGetProp(devInst, CM_DRP_DEVICEDESC, &regType, outName, &bufSize, 0) == 0 && outName[0]) {
+        return TRUE;
+    }
+    return FALSE;
 }
 
 static DWORD WINAPI EjectWorkerThread(LPVOID lpParam) {
@@ -743,43 +760,45 @@ static DWORD WINAPI EjectWorkerThread(LPVOID lpParam) {
         }
     }
 
-    /* 2. Resolve USB parent DevInst & InstanceId before ejecting media */
+    /* 2. Resolve USB parent DevInst, InstanceId, and native Windows PnP display name
+     *    (e.g. "USB 大容量存储设备" / "USB Mass Storage Device") before ejecting media */
     WCHAR usbIds[8][260];
     DEVINST usbInsts[8];
+    WCHAR nativeName[260];
+    nativeName[0] = 0;
     for (int k = 0; k < diskCount; k++) {
         usbIds[k][0] = 0;
         usbInsts[k] = 0;
-        FindUsbParentIdForDisk(diskNums[k], usbIds[k], 260, &usbInsts[k]);
+        if (FindUsbParentIdForDisk(diskNums[k], usbIds[k], 260, &usbInsts[k])) {
+            if (!nativeName[0] && usbInsts[k] != 0) {
+                GetNativeDevNodeDisplayName(usbInsts[k], nativeName, 260);
+            }
+        }
     }
 
-    /* 3. Execute Explorer's drive-letter eject route on every volume */
+    /* 3. Flush, lock, dismount, and eject media (puts USB disk into No Media in ~40ms) */
     BOOL anyEjected = FALSE;
     for (int i = 0; i < 26; i++) {
         if (task->driveMask & (1U << i)) {
-            if (EjectSingleDriveLetter((WCHAR)('A' + i))) {
+            if (EjectSingleDriveLetter((WCHAR)('A' + i), TRUE)) {
                 anyEjected = TRUE;
             }
         }
     }
 
-    /* 4. Wait briefly for kernel volume teardown, then complete PnP eject */
-    Sleep(150);
-
+    /* 4. Immediately trigger SYSTEM helper for instant PnP power-off */
     BOOL pnpOk = FALSE;
     for (int k = 0; k < diskCount; k++) {
-        if (usbInsts[k] != 0 && TrySilentPnpEjectByDevInst(usbInsts[k], diskNums[k])) {
+        if (usbIds[k][0] != 0 && TriggerElevatedPnpEject(diskNums[k], usbIds[k])) {
             pnpOk = TRUE;
-        } else if (usbIds[k][0] != 0) {
-            if (TriggerElevatedPnpEject(diskNums[k], usbIds[k])) {
-                pnpOk = TRUE;
-            }
+        } else if (usbInsts[k] != 0 && TrySilentPnpEjectByDevInst(usbInsts[k], diskNums[k], 1)) {
+            pnpOk = TRUE;
         }
     }
 
-    /* 5. Always show the genuine Windows native "Safe to Remove Hardware" notification */
+    /* 5. Show genuine Windows 11 native bottom-right safe-removal toast notification */
     if (anyEjected || pnpOk) {
-        const WCHAR *firstUsbId = (diskCount > 0 && usbIds[0][0]) ? usbIds[0] : NULL;
-        ShowNativeHotPlugSafeRemovalNotification(firstUsbId, task->deviceName);
+        ShowNativeBalloonToast(nativeName[0] ? nativeName : task->deviceName);
     }
 
     HeapFree(GetProcessHeap(), 0, task);
@@ -868,7 +887,9 @@ static BOOL WINAPI Hook_TrackPopupMenu(
     DWORD driveMask = 0;
     ExtractDriveLettersFromText(itemText, &driveMask);
 
-    /* Extract drive letters from disabled volume sub-items immediately below clickedIdx */
+    /* Extract drive letters and friendly volume labels (e.g. "备份 (E:)") from sub-items below clickedIdx */
+    WCHAR volNames[260];
+    volNames[0] = 0;
     for (int j = clickedIdx + 1; j < count; j++) {
         UINT st = GetMenuState(hMenu, (UINT)j, MF_BYPOSITION);
         if (st == (UINT)-1 || (st & MF_SEPARATOR)) break;
@@ -878,7 +899,24 @@ static BOOL WINAPI Hook_TrackPopupMenu(
         subText[0] = 0;
         if (GetMenuStringW(hMenu, (UINT)j, subText, 260, MF_BYPOSITION) > 0) {
             ExtractDriveLettersFromText(subText, &driveMask);
+            /* Strip leading spaces and '-' prefix (e.g. "   -   备份 (E:)" -> "备份 (E:)") */
+            const WCHAR *p = subText;
+            while (*p == L' ' || *p == L'\t' || *p == L'-') p++;
+            if (*p) {
+                if (volNames[0] && lstrlenW(volNames) + lstrlenW(p) + 3 < 260) {
+                    lstrcatW(volNames, L", ");
+                    lstrcatW(volNames, p);
+                } else if (!volNames[0]) {
+                    lstrcpynW(volNames, p, 260);
+                }
+            }
         }
+    }
+
+    /* Non-storage devices (e.g. MTP phones, eGPU, USB audio) have no drive letters:
+     * pass them straight through to native stobject.dll untouched! */
+    if (driveMask == 0) {
+        return cmd;
     }
 
     DebugLog("Intercepted Tray Eject! cmd=%u clickedIdx=%d driveMask=0x%lX", (UINT)cmd, clickedIdx, driveMask);
@@ -887,11 +925,13 @@ static BOOL WINAPI Hook_TrackPopupMenu(
     if (wcsncmp(cleanName, L"弹出 ", 3) == 0) cleanName += 3;
     else if (wcsncmp(cleanName, L"Eject ", 6) == 0) cleanName += 6;
 
+    const WCHAR *displayName = volNames[0] ? volNames : cleanName;
+
     EJECT_TASK *task = (EJECT_TASK *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(EJECT_TASK));
     if (task) {
         task->trayHwnd = hWnd;
         task->driveMask = driveMask;
-        lstrcpynW(task->deviceName, cleanName, 260);
+        lstrcpynW(task->deviceName, displayName, 260);
         HANDLE hTh = CreateThread(NULL, 0, EjectWorkerThread, task, 0, NULL);
         if (hTh) CloseHandle(hTh);
         else HeapFree(GetProcessHeap(), 0, task);

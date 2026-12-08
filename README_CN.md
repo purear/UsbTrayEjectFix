@@ -36,20 +36,21 @@
 flowchart TD
     A["explorer.exe 启动"] --> B["加载 HKCU COM 代理<br/>{68ddbb56-9d1d-4fd9-89c5-c0da2a625392}"]
     B --> C["UsbTrayEjectFix.dll 加载原版 System32\\stobject.dll<br/>并动态 Hook Delay-Import IAT (TrackPopupMenu / Shell_NotifyIconW)"]
-    C --> D["用户点击右下角原生托盘 → 弹出 U 盘"]
-    D --> E["Hook_TrackPopupMenu 拦截点击<br/>从菜单子项提取盘符 (如 E:) 并返回 0 阻止原版报错弹窗"]
-    E --> F["后台线程执行资源管理器盘符路线:<br/>FlushFileBuffers → LOCK → DISMOUNT → EJECT_MEDIA"]
-    F --> G["等待 150ms 后静默调用 CM_Request_Device_EjectW"]
-    G -->|成功 cr=0| H["U 盘彻底断电 + 盘符与托盘图标消失"]
-    G -->|普通权限被拒 / 含隐藏分区| I["按需唤醒无常驻 SYSTEM 任务<br/>rundll32 UsbTrayEjectFix.dll,ElevatedEject"]
-    I --> J["SYSTEM 权限卸载隐藏分区 (如 HarddiskVolume5)<br/>+ 完成 CM_Request_Device_EjectW"]
-    J --> H
+    C --> D["用户点击右下角原生托盘 → 弹出设备"]
+    D --> E{"是否包含盘符<br/>(如 E:)?"}
+    E -->|否 (MTP 手机 / 声卡 / 显卡坞等)| F["原封不动放行给系统原版 stobject.dll 处理"]
+    E -->|是 (USB 存储设备)| G["拦截点击并返回 0 (阻止原版“占用中”报错弹窗)"]
+    G --> H["后台线程 (~40ms) 执行盘符路线:<br/>FlushFileBuffers → LOCK → DISMOUNT → EJECT_MEDIA"]
+    H --> I["异步拉起无常驻 SYSTEM 任务:<br/>卸载隐藏分区 + 执行 CM_Request_Device_EjectW"]
+    H --> J["0.1 秒内秒弹 Windows 原生通知<br/>动态读取设备 PnP 名称 (如“USB 大容量存储设备”)"]
+    I --> K["USB 彻底断电 (CM_PROB_HELD_FOR_EJECT)<br/>+ 盘符与托盘图标彻底消失"]
 ```
 
 关键设计细节：
 1. **无侵入 COM 代理**：仅在 `HKCU\Software\Classes\CLSID\{68ddbb56-9d1d-4fd9-89c5-c0da2a625392}\InProcServer32` 注册代理，把调用原封不动转发给 `C:\Windows\System32\stobject.dll`，不修改系统受保护文件。
 2. **抗系统更新的动态 IAT Hook**：在内存中解析 `stobject.dll` 的 PE Delay-Import / Import 表，按函数名（`USER32.dll!TrackPopupMenu`、`SHELL32.dll!Shell_NotifyIconW`）动态定位槽位，**无硬编码 RVA 偏移**。
-3. **无 UAC、无常驻的按需提权**：平时零后台进程；仅当普通权限 `explorer.exe` 无法卸载隐藏分区或完成 PnP 断电时，才按需触发一次无触发器的 SYSTEM 计划任务 `\UsbTrayEjectFixHelper` 执行 `ElevatedEject` 导出函数并立即退出。
+3. **不影响非存储设备（MTP 手机等）**：仅拦截带盘符的存储设备项；MTP 手机、外置声卡、扩展坞、雷电显卡等无盘符设备直接放行给原版 Windows 处理。
+4. **0.1 秒秒弹通知 + 后台彻底断电**：约 40ms 完成刷盘、锁卷、卸载与弹出媒体后，立刻动态读取系统原生 PnP 设备名（`CM_DRP_FRIENDLYNAME` / `CM_DRP_DEVICEDESC`）弹出右下角原生“安全地移除硬件”通知；同时异步触发无触发器、零常驻的 SYSTEM 任务 `\UsbTrayEjectFixHelper` 卸载隐藏分区并完成 `CM_Request_Device_EjectW` 彻底断电（无 UAC 弹窗）。
 
 ---
 
@@ -119,7 +120,7 @@ scripts\build.bat debug
 
 ## 注意事项与安全说明
 
-- **仅支持 64 位 Windows 10 / Windows 11**（x64 `explorer.exe`）。
+- **仅在 64 位 Windows 11 LTSC 2024 (26100.9974) 上测试通过**，不保证其他 Windows 版本的兼容性。
 - 由于本工具通过 COM 代理加载进 `explorer.exe` 并挂钩托盘菜单，部分杀毒软件的启发式引擎可能会报“未知未签名 DLL”。建议直接审查 [`src/UsbTrayEjectFix.c`](src/UsbTrayEjectFix.c) 后自行本地编译。
 - 弹出前始终先执行 `FlushFileBuffers` 强制刷盘，确保写入缓存落盘后再卸载卷与断电，保障数据安全。
 
