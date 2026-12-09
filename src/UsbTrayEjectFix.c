@@ -675,26 +675,79 @@ static void ShowSafeRemoveNotification(HWND trayHwnd, const WCHAR *deviceName) {
 static void ShowNativeBalloonToast(const WCHAR *deviceName) {
     if (!Real_Shell_NotifyIconW) return;
 
+    /* First try notifying directly on stobject.dll's own live USB tray icon (exact native badge!) */
+    HWND liveHwnd = NULL;
+    UINT liveUid = 0;
+    BOOL liveHasGuid = FALSE;
+    GUID liveGuid;
+    EnterCriticalSection(&g_cs);
+    liveHwnd = g_trayHwnd;
+    liveUid = g_trayUid;
+    liveHasGuid = g_trayHasGuid;
+    liveGuid = g_trayGuid;
+    LeaveCriticalSection(&g_cs);
+
+    if (liveHwnd) {
+        NOTIFYICONDATAW_LOCAL liveNid;
+        ZeroMemory(&liveNid, sizeof(liveNid));
+        liveNid.cbSize = sizeof(NOTIFYICONDATAW_LOCAL);
+        liveNid.hWnd = liveHwnd;
+        liveNid.uID = liveUid;
+        liveNid.uFlags = NIF_INFO | (liveHasGuid ? NIF_GUID : 0);
+        if (liveHasGuid) liveNid.guidItem = liveGuid;
+        liveNid.dwInfoFlags = NIIF_INFO;
+        lstrcpynW(liveNid.szInfoTitle, L"安全地移除硬件", 64);
+        wsprintfW(liveNid.szInfo, L"“%s”设备现在可安全地从计算机移除。",
+            (deviceName && deviceName[0]) ? deviceName : L"USB 大容量存储设备");
+        if (Real_Shell_NotifyIconW(NIM_MODIFY, &liveNid)) {
+            return;
+        }
+    }
+
     HWND hTemp = CreateWindowExW(0, L"STATIC", L"UsbTrayEjectFixNotify",
-        0, 0, 0, 0, 0, HWND_MESSAGE, NULL, g_hSelf, NULL);
+        0, 0, 0, 0, 0, NULL, NULL, g_hSelf, NULL);
     if (!hTemp) return;
+
+    /* Load the genuine Windows USB-with-checkmark icon for the top-left app badge */
+    HMODULE hResMod = NULL;
+    HICON hUsbIcon = NULL;
+    WCHAR sysPath[MAX_PATH];
+    UINT slen = GetSystemDirectoryW(sysPath, MAX_PATH);
+    if (slen > 0 && slen + 24 < MAX_PATH) {
+        lstrcatW(sysPath, L"\\hotplug.dll");
+        hResMod = LoadLibraryExW(sysPath, NULL, 0x00000022 /* LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE */);
+        if (hResMod) {
+            hUsbIcon = (HICON)LoadImageW(hResMod, (LPCWSTR)100, IMAGE_ICON, 32, 32, 0);
+        }
+    }
+    if (!hUsbIcon) {
+        hUsbIcon = LoadIconW(NULL, (LPCWSTR)32516 /* IDI_INFORMATION */);
+    }
 
     NOTIFYICONDATAW_LOCAL nid;
     ZeroMemory(&nid, sizeof(nid));
     nid.cbSize = sizeof(NOTIFYICONDATAW_LOCAL);
     nid.hWnd = hTemp;
-    nid.uID = 0x5AFE;
-    nid.uFlags = 0x00000002 /* NIF_ICON */ | NIF_TIP | NIF_INFO;
-    nid.hIcon = LoadIconW(NULL, (LPCWSTR)32516 /* IDI_INFORMATION */);
-    nid.dwInfoFlags = NIIF_INFO;
+    nid.uID = 0x5B01; /* Fresh uID so WpnUserService caches our USB-with-checkmark icon */
+    nid.uFlags = 0x00000001 /* NIF_MESSAGE */ | 0x00000002 /* NIF_ICON */ | NIF_TIP;
+    nid.uCallbackMessage = 0x8001; /* WM_APP + 1 */
+    nid.hIcon = hUsbIcon;
     lstrcpynW(nid.szTip, L"安全地移除硬件", 128);
-    lstrcpynW(nid.szInfoTitle, L"安全地移除硬件", 64);
-    wsprintfW(nid.szInfo, L"“%s”设备现在可安全地从计算机移除。",
-        (deviceName && deviceName[0]) ? deviceName : L"USB 大容量存储设备");
 
     if (Real_Shell_NotifyIconW(NIM_ADD, &nid)) {
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO; /* Big blue 'i' on left + USB-with-checkmark icon at top-left! */
+        lstrcpynW(nid.szInfoTitle, L"安全地移除硬件", 64);
+        wsprintfW(nid.szInfo, L"“%s”设备现在可安全地从计算机移除。",
+            (deviceName && deviceName[0]) ? deviceName : L"USB 大容量存储设备");
+        Real_Shell_NotifyIconW(NIM_MODIFY, &nid);
         Sleep(3500);
         Real_Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+
+    if (hResMod) {
+        if (hUsbIcon) DestroyIcon(hUsbIcon);
+        FreeLibrary(hResMod);
     }
     DestroyWindow(hTemp);
 }
